@@ -54,18 +54,38 @@ describe("layoutFlowchart alignment", () => {
     expect(right.x - (left.x + left.width)).toBeGreaterThanOrEqual(21.999);
   });
 
-  it("keeps a long edge's lane inside the drawing bounds", () => {
-    const layout = layoutFlowchart(
-      parseFlowchart(`flowchart TD
-  A[Start] --> B[Middle]
-  B --> C[End]
-  A --> C`)!,
-    );
-    const bypass = layout.edges.find((edge) => edge.from === "A" && edge.to === "C")!;
-    expect(bypass.segments.length).toBeGreaterThan(0);
-    for (const segment of bypass.segments) {
-      expect(segment.x).toBeGreaterThanOrEqual(-0.001);
-      expect(segment.x + segment.width).toBeLessThanOrEqual(layout.width + 0.001);
+  it("keeps a long edge's lane outside the nodes and inside the drawing for every direction", () => {
+    for (const dir of ["TD", "TB", "BT", "LR", "RL"]) {
+      const layout = layoutFlowchart(
+        parseFlowchart(`flowchart ${dir}
+  A --> B
+  B --> C
+  C --> D
+  A --> D`)!,
+      );
+      const bypass = layout.edges.find((edge) => edge.from === "A" && edge.to === "D")!;
+      const expected = { TD: "down", TB: "down", BT: "up", LR: "right", RL: "left" } as const;
+      expect(bypass.arrowAt?.direction).toBe(expected[dir as keyof typeof expected]);
+      expect(bypass.segments.length).toBeGreaterThan(0);
+
+      const lane = bypass.segments[2]!;
+      if (dir === "LR" || dir === "RL") {
+        expect(lane.y).toBeGreaterThan(Math.max(...layout.nodes.map((node) => node.y + node.height)));
+        expect(lane.y + lane.height).toBeLessThanOrEqual(layout.height);
+      } else {
+        expect(lane.x).toBeGreaterThan(Math.max(...layout.nodes.map((node) => node.x + node.width)));
+        expect(lane.x + lane.width).toBeLessThanOrEqual(layout.width);
+      }
+      for (const segment of bypass.segments) {
+        expect(segment.x).toBeGreaterThanOrEqual(-0.001);
+        expect(segment.y).toBeGreaterThanOrEqual(-0.001);
+        expect(segment.x + segment.width).toBeLessThanOrEqual(layout.width + 0.001);
+        expect(segment.y + segment.height).toBeLessThanOrEqual(layout.height + 0.001);
+      }
+      expect(bypass.arrowAt!.x).toBeGreaterThanOrEqual(0);
+      expect(bypass.arrowAt!.y).toBeGreaterThanOrEqual(0);
+      expect(bypass.arrowAt!.x).toBeLessThanOrEqual(layout.width);
+      expect(bypass.arrowAt!.y).toBeLessThanOrEqual(layout.height);
     }
   });
 });
