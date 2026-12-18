@@ -177,6 +177,105 @@ export function orderLayers(
 
 const horizontal = (direction: Direction) => direction === "LR" || direction === "RL";
 
+type Size = { width: number; height: number };
+
+/**
+ * Breadth positions for every node, aligned along edges and packed without overlaps.
+ *
+ * Each layer is placed after its parents: a node asks to sit under the average
+ * center of its parents, and the row is then projected onto the minimum spacing
+ * constraints with an isotonic regression (pool adjacent violators). Centering
+ * every row independently instead lets lengths drift with node widths, which
+ * turns parent-child edges into jogs between layers.
+ */
+function placeBreadth(
+  rows: string[][],
+  layers: Map<string, number>,
+  edges: FlowEdge[],
+  sizes: Map<string, Size>,
+  across: boolean,
+): { left: Map<string, number>; total: number } {
+  const span = (id: string): number => {
+    const size = sizes.get(id) as Size;
+    return across ? size.height : size.width;
+  };
+  const parents = new Map<string, string[]>();
+  for (const edge of edges) {
+    const fromLayer = layers.get(edge.from);
+    const toLayer = layers.get(edge.to);
+    if (fromLayer === undefined || toLayer === undefined || fromLayer >= toLayer) continue;
+    parents.set(edge.to, [...(parents.get(edge.to) ?? []), edge.from]);
+  }
+
+  const left = new Map<string, number>();
+
+  rows.forEach((row, rowIndex) => {
+    if (rowIndex === 0) {
+      let cursor = 0;
+      for (const id of row) {
+        left.set(id, cursor);
+        cursor += span(id) + NODE_GAP;
+      }
+      return;
+    }
+
+    const previous = new Set(rows[rowIndex - 1] ?? []);
+    const desired = row.map((id, index) => {
+      const all = parents.get(id) ?? [];
+      const near = all.filter((parent) => previous.has(parent));
+      const source = near.length > 0 ? near : all.filter((parent) => left.has(parent));
+      if (source.length > 0) {
+        const mean =
+          source.reduce(
+            (sum, parent) => sum + (left.get(parent) as number) + span(parent) / 2,
+            0,
+          ) / source.length;
+        return mean - span(id) / 2;
+      }
+      const before = row[index - 1];
+      return before === undefined ? 0 : (left.get(before) as number) + span(before) + NODE_GAP;
+    });
+
+    const offsets: number[] = [];
+    let offset = 0;
+    for (const id of row) {
+      offsets.push(offset);
+      offset += span(id) + NODE_GAP;
+    }
+
+    // x_i >= x_{i-1} + span_{i-1} + NODE_GAP becomes y_i >= y_{i-1} for y_i = x_i - offsets_i.
+    const blocks: { sum: number; count: number; start: number; end: number }[] = [];
+    desired.forEach((value, index) => {
+      blocks.push({ sum: value - (offsets[index] as number), count: 1, start: index, end: index });
+      while (blocks.length > 1) {
+        const last = blocks[blocks.length - 1] as (typeof blocks)[number];
+        const prior = blocks[blocks.length - 2] as (typeof blocks)[number];
+        if (prior.sum / prior.count <= last.sum / last.count) break;
+        prior.sum += last.sum;
+        prior.count += last.count;
+        prior.end = last.end;
+        blocks.pop();
+      }
+    });
+    for (const block of blocks) {
+      const value = block.sum / block.count;
+      for (let index = block.start; index <= block.end; index += 1) {
+        left.set(row[index] as string, value + (offsets[index] as number));
+      }
+    }
+  });
+
+  let min = Number.POSITIVE_INFINITY;
+  let max = Number.NEGATIVE_INFINITY;
+  for (const [id, x] of left) {
+    min = Math.min(min, x);
+    max = Math.max(max, x + span(id));
+  }
+  if (!Number.isFinite(min)) return { left, total: 0 };
+  for (const [id, x] of left) left.set(id, x - min);
+  return { left, total: max - min };
+}
+
 export function layoutFlowchart(chart: Flowchart): FlowLayout {
   // Edge labels render on one line; collapse line breaks from `<br>` here so
   // measurement and rendering agree.
@@ -193,14 +292,7 @@ export function layoutFlowchart(chart: Flowchart): FlowLayout {
   // what makes LR fall out of the same maths as TD.
   const depthOffsets: number[] = [];
   let depthCursor = 0;
-  const rowBreadth = rows.map((row) => {
-    const total = row.reduce((sum, id) => {
-      const size = sizes.get(id) as { width: number; height: number };
-      return sum + (across ? size.height : size.width);
-    }, 0);
-    return total + Math.max(0, row.length - 1) * NODE_GAP;
-  });
-  const widestRow = Math.max(...rowBreadth, 0);
+  const breadth = placeBreadth(rows, layers, edges, sizes, across);
 
   const gaps = rows.map(() => LAYER_GAP);
   for (const edge of edges) {
@@ -230,22 +322,20 @@ export function layoutFlowchart(chart: Flowchart): FlowLayout {
 
   const placed = new Map<string, LaidOutNode>();
   rows.forEach((row, rowIndex) => {
-    let breadthCursor = (widestRow - rowBreadth[rowIndex]) / 2;
+    const depthStart = depthOffsets[rowIndex];
     for (const id of row) {
       const size = sizes.get(id) as { width: number; height: number };
       const node = byId.get(id) as FlowNode;
-      const breadthSpan = across ? size.height : size.width;
-      const depthStart = depthOffsets[rowIndex];
+      const breadthStart = breadth.left.get(id) as number;
 
       placed.set(id, {
         ...node,
         layer: rowIndex,
         width: size.width,
         height: size.height,
-        x: across ? depthStart : breadthCursor,
-        y: across ? breadthCursor : depthStart,
+        x: across ? depthStart : breadthStart,
+        y: across ? breadthStart : depthStart,
       });
-      breadthCursor += breadthSpan + NODE_GAP;
     }
   });
 
@@ -270,15 +360,15 @@ export function layoutFlowchart(chart: Flowchart): FlowLayout {
   const longEdges = edges.filter(spans);
   const laneBand = longEdges.length * LANE_GAP + (longEdges.length > 0 ? LANE_GAP : 0);
 
-  const contentBreadth = across ? widestRow : totalDepth;
+  const contentBreadth = breadth.total;
   const lanes = new Map(longEdges.map((edge, index) => [edge, contentBreadth + LANE_GAP * (index + 1)]));
 
   const routed = edges.map((edge) =>
     route(edge, finals.get(edge.from), finals.get(edge.to), across, lanes.get(edge)),
   );
 
-  const width = across ? totalDepth : widestRow + laneBand;
-  const height = across ? widestRow + laneBand : totalDepth;
+  const width = across ? totalDepth : breadth.total + laneBand;
+  const height = across ? breadth.total + laneBand : totalDepth;
 
   let minX = 0;
   let minY = 0;
